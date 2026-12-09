@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import JSONResponse
 
-from siren import models
+from siren import config, models
 from siren.api.auth import verify_token
 from siren.jobs.errors import sanitize_job_error
 from siren.jobs.runner import (
@@ -37,6 +37,14 @@ async def create_transcript_job(
 ) -> TranscriptJobAccepted:
     try:
         target_model = models.resolve_transcription_model_name(model)
+        if models.is_cohere_model(target_model):
+            try:
+                config.normalize_cohere_language(language)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                )
         job_id, position = await job_runner.enqueue(
             file,
             model=target_model,

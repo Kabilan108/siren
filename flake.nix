@@ -3,12 +3,17 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    cohere-asr-c = {
+      url = "github:antirez/cohere-asr.c/eb75eec1a5e0db63ae44717fa20a5b3c98fab1b3";
+      flake = false;
+    };
   };
 
   outputs =
     {
       self,
       nixpkgs,
+      cohere-asr-c,
     }:
     let
       system = "x86_64-linux";
@@ -17,8 +22,21 @@
         config.allowUnfree = true;
         config.cudaSupport = true;
       };
+      cohereAsrCuda = pkgs.callPackage ./nix/cohere-asr.nix {
+        src = cohere-asr-c;
+        cudaSupport = true;
+      };
+      cohereAsrCpu = pkgs.callPackage ./nix/cohere-asr.nix {
+        src = cohere-asr-c;
+        cudaSupport = false;
+      };
     in
     {
+      packages.${system} = {
+        cohere-asr-cuda = cohereAsrCuda;
+        cohere-asr-cpu = cohereAsrCpu;
+      };
+
       devShell.${system} = pkgs.mkShell {
         buildInputs = with pkgs; [
           pkgs.python313
@@ -33,6 +51,7 @@
 
         shellHook = ''
           export CUDA_PATH=${pkgs.cudaPackages.cudatoolkit}
+          export SIREN_COHERE_LIB=${cohereAsrCuda}/lib/libcohere_asr.so
           export LD_LIBRARY_PATH=${
             pkgs.lib.makeLibraryPath [
               pkgs.zlib
@@ -66,6 +85,11 @@
             pkgs.cudaPackages.cudnn
             pkgs.libsndfile
           ];
+          cohereAsrLib = pkgs.callPackage ./nix/cohere-asr.nix {
+            src = cohere-asr-c;
+            cudaSupport = true;
+            cudaArch = cfg.cudaArch;
+          };
         in
         {
           options.services.siren = {
@@ -91,6 +115,12 @@
               type = lib.types.path;
               default = "/var/lib/siren/huggingface";
               description = "HF_HOME for model downloads and cache.";
+            };
+
+            cudaArch = lib.mkOption {
+              type = lib.types.str;
+              default = "sm_86";
+              description = "CUDA architecture target for libcohere_asr.so.";
             };
           };
 
@@ -122,6 +152,7 @@
                 UV_PYTHON_DOWNLOADS = "never";
                 UV_PYTHON = "${python}/bin/python3.13";
                 CUDA_PATH = "${pkgs.cudaPackages.cudatoolkit}";
+                SIREN_COHERE_LIB = "${cohereAsrLib}/lib/libcohere_asr.so";
                 LD_LIBRARY_PATH = "${runtimeLibs}:/run/opengl-driver/lib";
               };
 

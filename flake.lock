@@ -1,5 +1,22 @@
 {
   "nodes": {
+    "cohere-asr-c": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796754329,
+        "narHash": "sha256-ZCY3gV3jT/2g+FQfA2NwjiJNEusH2FJIG82T608ikBQ=",
+        "owner": "antirez",
+        "repo": "cohere-asr.c",
+        "rev": "eb75eec1a5e0db63ae44717fa20a5b3c98fab1b3",
+        "type": "github"
+      },
+      "original": {
+        "owner": "antirez",
+        "repo": "cohere-asr.c",
+        "rev": "eb75eec1a5e0db63ae44717fa20a5b3c98fab1b3",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1766902085,
@@ -18,6 +35,7 @@
     },
     "root": {
       "inputs": {
+        "cohere-asr-c": "cohere-asr-c",
         "nixpkgs": "nixpkgs"
       }
     }

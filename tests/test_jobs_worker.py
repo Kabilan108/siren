@@ -116,8 +116,9 @@ async def test_transcription_offsets_words_by_actual_chunk_start(
             *,
             language: str | None,
             word_timestamps: bool,
+            transcript_mode: str | None = None,
         ) -> TranscriptionResult:
-            del audio_path, language
+            del audio_path, language, transcript_mode
             assert word_timestamps is True
             index = self.call_index
             self.call_index += 1
