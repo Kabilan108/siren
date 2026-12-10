@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.0 - 2026-12-10
+
+- Added PhoneticCanon algorithmic phonetic glossary canonicalization across Cohere, Parakeet, and Whisper.
+- Added shared defaults through `SIREN_DEFAULT_VOCABULARY` and per-request `vocabulary` overrides. Pass `[]` to opt out.
+- Added `vocabulary` support to `POST /v1/jobs/transcripts`.
+- Added structured `vocab_terms` and `vocab_edits` logging.
+
 ## 1.3.0 - 2026-12-09
 
 - Added the Cohere Transcribe 2.0 backend backed by `cohere-asr.c` (CUDA) with Nix packaging.
