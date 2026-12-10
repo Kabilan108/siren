@@ -13,6 +13,7 @@ import numpy as np
 from siren import config
 from siren.audio import get_wav_info
 from siren.backends.speech_gate import read_16k_mono
+from siren.canonicalize import canonicalize_result
 from siren.concurrency import run_in_worker_thread
 from siren.logging_utils import log_event
 from siren.schemas import (
@@ -271,14 +272,7 @@ class CohereBackend:
         vocabulary: Sequence[str] | None = None,
         transcript_mode: str | None = None,
     ) -> TranscriptionResult:
-        if vocabulary is not None:
-            log_event(
-                logging.INFO,
-                "vocabulary_ignored",
-                request_id=request_id,
-                reason="model does not support boosting",
-            )
-
+        active_vocabulary = config.resolve_vocabulary(vocabulary)
         resolved_language = config.normalize_cohere_language(language)
         resolved_mode = transcript_mode if transcript_mode is not None else "clean"
         if resolved_mode not in {"clean", "verbatim"}:
@@ -316,23 +310,6 @@ class CohereBackend:
         text, words, stats, duration = await run_in_worker_thread(run)
         elapsed_ms = int((time.perf_counter() - start) * 1000)
 
-        log_event(
-            logging.INFO,
-            "cohere_transcribe",
-            request_id=request_id,
-            model=self.model_name,
-            backend=self.backend_name,
-            language=resolved_language,
-            transcript_mode=resolved_mode,
-            word_timestamps=word_timestamps,
-            latency_ms=elapsed_ms,
-            encode_ms=round(float(stats["encode_ms"]), 1),
-            decode_ms=round(float(stats["decode_ms"]), 1),
-            tokens=int(stats["tokens"]),
-            c_segments=int(stats["segments"]),
-            **audio_info,
-        )
-
         if word_timestamps and words:
             segments = segment_words(words)
         elif text:
@@ -348,12 +325,34 @@ class CohereBackend:
         else:
             segments = []
 
-        return TranscriptionResult(
+        result = TranscriptionResult(
             text=text,
             language=resolved_language,
             duration=duration,
             segments=segments,
         )
+        result, vocab_edits = canonicalize_result(result, active_vocabulary)
+
+        log_event(
+            logging.INFO,
+            "cohere_transcribe",
+            request_id=request_id,
+            model=self.model_name,
+            backend=self.backend_name,
+            language=resolved_language,
+            transcript_mode=resolved_mode,
+            word_timestamps=word_timestamps,
+            latency_ms=elapsed_ms,
+            encode_ms=round(float(stats["encode_ms"]), 1),
+            decode_ms=round(float(stats["decode_ms"]), 1),
+            tokens=int(stats["tokens"]),
+            c_segments=int(stats["segments"]),
+            vocab_terms=len(active_vocabulary),
+            vocab_edits=len(vocab_edits),
+            **audio_info,
+        )
+
+        return result
 
 
 def load_cohere_backend(model_name: str) -> CohereBackend:
@@ -362,6 +361,8 @@ def load_cohere_backend(model_name: str) -> CohereBackend:
         raise RuntimeError(
             "SIREN_COHERE_LIB is not set; build libcohere_asr.so via Nix or set SIREN_COHERE_LIB."
         )
+    # Validate default vocabulary before slow model load so bad env values fail fast.
+    config.default_vocabulary()
     lib = CohereLibrary(lib_path)
     model_dir = resolve_cohere_model_dir(model_name)
     ctx = lib.load_timed(str(model_dir), threads=0)

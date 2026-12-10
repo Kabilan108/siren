@@ -9,7 +9,7 @@ import stat
 import sys
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from fastapi import UploadFile
@@ -191,6 +191,7 @@ class JobRunner:
         *,
         model: str,
         language: str | None,
+        vocabulary: Sequence[str] | None = None,
     ) -> tuple[str, int]:
         await self.start()
         async with self._queue_lock:
@@ -228,6 +229,8 @@ class JobRunner:
                 "created_at": now,
                 "updated_at": now,
             }
+            if vocabulary is not None:
+                state["vocabulary"] = list(vocabulary)
             async with self._queue_lock:
                 if len(self._queued_order) >= self.max_queued_jobs:
                     raise JobQueueFullError(self.max_queued_jobs)

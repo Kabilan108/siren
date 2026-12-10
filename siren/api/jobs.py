@@ -14,6 +14,7 @@ from siren.schemas import (
     TranscriptJobResult,
     TranscriptJobStatus,
 )
+from siren.vocabulary import MAX_TERM_CHARS, MAX_TERMS, parse_vocabulary
 
 router = APIRouter()
 
@@ -34,8 +35,25 @@ async def create_transcript_job(
         None,
         description="Optional ISO-639-1 input language.",
     ),
+    vocabulary: str | None = Form(
+        None,
+        description=(
+            "Optional JSON array of glossary terms for phonetic canonicalization, "
+            f"at most {MAX_TERMS} terms of 1-{MAX_TERM_CHARS} characters. "
+            "Omit to use the server default; [] disables canonicalization."
+        ),
+    ),
 ) -> TranscriptJobAccepted:
     try:
+        vocab_terms: list[str] | None = None
+        if vocabulary is not None:
+            try:
+                vocab_terms = parse_vocabulary(vocabulary)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid vocabulary: {exc}",
+                )
         target_model = models.resolve_transcription_model_name(model)
         if models.is_cohere_model(target_model):
             try:
@@ -45,11 +63,19 @@ async def create_transcript_job(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=str(exc),
                 )
-        job_id, position = await job_runner.enqueue(
-            file,
-            model=target_model,
-            language=language,
-        )
+        if vocab_terms is not None:
+            job_id, position = await job_runner.enqueue(
+                file,
+                model=target_model,
+                language=language,
+                vocabulary=vocab_terms,
+            )
+        else:
+            job_id, position = await job_runner.enqueue(
+                file,
+                model=target_model,
+                language=language,
+            )
         return TranscriptJobAccepted(
             id=job_id,
             status="queued",
