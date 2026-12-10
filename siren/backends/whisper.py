@@ -10,6 +10,7 @@ from numpy.typing import NDArray
 
 from siren import config
 from siren.backends.speech_gate import has_speech
+from siren.canonicalize import canonicalize_result
 from siren.concurrency import run_in_worker_thread
 from siren.logging_utils import log_event
 from siren.schemas import (
@@ -101,14 +102,6 @@ class WhisperBackend:
         vocabulary: Sequence[str] | None = None,
         transcript_mode: str | None = None,
     ) -> TranscriptionResult:
-        # Whisper keeps its fixed terminology prompt; boost lists are Parakeet-only.
-        if vocabulary is not None:
-            log_event(
-                logging.INFO,
-                "vocabulary_ignored",
-                request_id=request_id,
-                reason="model does not support boosting",
-            )
         if transcript_mode is not None:
             log_event(
                 logging.INFO,
@@ -116,9 +109,19 @@ class WhisperBackend:
                 request_id=request_id,
                 reason="model does not support transcript_mode",
             )
-        return await process_whisper_transcription(
+        active_vocabulary = config.resolve_vocabulary(vocabulary)
+        result = await process_whisper_transcription(
             audio_path,
             self.model,
             language,
             word_timestamps=word_timestamps,
         )
+        result, vocab_edits = canonicalize_result(result, active_vocabulary)
+        log_event(
+            logging.INFO,
+            "whisper_transcribe",
+            request_id=request_id,
+            vocab_terms=len(active_vocabulary),
+            vocab_edits=len(vocab_edits),
+        )
+        return result

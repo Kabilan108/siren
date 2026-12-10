@@ -1,6 +1,8 @@
 """Job-worker adapter for the API process's resident ASR model."""
 
 import asyncio
+import json
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -40,6 +42,7 @@ class ResidentBackend:
         language: str | None = None,
         word_timestamps: bool = False,
         request_id: str | None = None,
+        vocabulary: Sequence[str] | None = None,
         transcript_mode: str | None = None,
     ) -> TranscriptionResult:
         data = {"model": self.model_name, "response_format": "verbose_json"}
@@ -47,6 +50,8 @@ class ResidentBackend:
             data["timestamp_granularities[]"] = "word"
         if language is not None:
             data["language"] = language
+        if vocabulary is not None:
+            data["vocabulary"] = json.dumps(list(vocabulary))
         if transcript_mode is not None:
             data["transcript_mode"] = transcript_mode
         # The worker supplies bounded WAV chunks; read off its event loop.

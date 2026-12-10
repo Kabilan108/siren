@@ -2,6 +2,7 @@ import json
 import logging
 import math
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -123,15 +124,47 @@ def parakeet_claude_hint_enabled() -> bool:
 
 
 def parakeet_default_vocabulary() -> list[str]:
-    """Boost terms used when a request omits `vocabulary`.
+    """Boost terms used for Parakeet when a request omits `vocabulary`.
 
-    An explicit SIREN_PARAKEET_BOOST_TERMS (including `[]`) wins; otherwise the
-    legacy Claude hint keeps its evaluated single-term list.
+    Precedence:
+    1. `SIREN_PARAKEET_BOOST_TERMS` (including `[]`)
+    2. `SIREN_DEFAULT_VOCABULARY` (including `[]`)
+    3. Legacy `SIREN_PARAKEET_CLAUDE_HINT=true` -> `["Claude"]`
     """
     raw = os.environ.get("SIREN_PARAKEET_BOOST_TERMS")
     if raw is not None and raw.strip():
         return parse_vocabulary(raw, source="SIREN_PARAKEET_BOOST_TERMS")
+    shared = os.environ.get("SIREN_DEFAULT_VOCABULARY")
+    if shared is not None and shared.strip():
+        return parse_vocabulary(shared, source="SIREN_DEFAULT_VOCABULARY")
     return ["Claude"] if parakeet_claude_hint_enabled() else []
+
+
+def default_vocabulary() -> list[str]:
+    """Server default vocabulary used when a request omits `vocabulary`.
+
+    Precedence:
+    1. `SIREN_DEFAULT_VOCABULARY` (including `[]`)
+    2. `SIREN_PARAKEET_BOOST_TERMS` (legacy; including `[]`)
+    3. Legacy `SIREN_PARAKEET_CLAUDE_HINT=true` -> `["Claude"]`
+    """
+    raw = os.environ.get("SIREN_DEFAULT_VOCABULARY")
+    if raw is not None and raw.strip():
+        return parse_vocabulary(raw, source="SIREN_DEFAULT_VOCABULARY")
+    return parakeet_default_vocabulary()
+
+
+def resolve_vocabulary(
+    vocabulary: Sequence[str] | None,
+    *,
+    default: Sequence[str] | None = None,
+) -> list[str]:
+    """Resolve effective vocabulary; explicit `[]` disables canonicalization."""
+    if vocabulary is not None:
+        return list(vocabulary)
+    if default is not None:
+        return list(default)
+    return default_vocabulary()
 
 
 @dataclass(frozen=True)

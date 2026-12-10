@@ -16,8 +16,10 @@ from typing import Any
 import httpx
 import torch
 
+from siren import config
 from siren.alignment import align_words, get_speaker_smoothing
 from siren.audio import get_wav_info
+from siren.canonicalize import canonicalize_text
 from siren.diarization import get_diarization_model
 from siren.diarization.worker import normalize_speaker_label, parse_turns
 from siren.io import atomic_write_json
@@ -26,6 +28,7 @@ from siren.jobs.resident import ResidentBackend, validate_resident_url
 from siren.logging_utils import log_event
 from siren.models import close_backend, is_cohere_model, load_backend
 from siren.schemas import DiarizationTurn, TranscriptionWord
+from siren.vocabulary import normalize_vocabulary
 
 _PARENT_POLL_SECONDS = 5.0
 _SILENCE_DURATION_SECONDS = 0.4
@@ -247,6 +250,7 @@ async def _transcribe_chunks(
     *,
     model_name: str,
     language: str | None,
+    vocabulary: Sequence[str] | None = None,
 ) -> tuple[str, str, list[TranscriptionWord]]:
     resident_url = os.environ.get("SIREN_JOB_ASR_URL")
     if resident_url:
@@ -266,12 +270,21 @@ async def _transcribe_chunks(
     try:
         transcript_mode = "verbatim" if is_cohere_model(model_name) else None
         for index, (chunk_path, start_offset) in enumerate(chunks):
-            result = await backend.transcribe(
-                str(chunk_path),
-                language=language,
-                word_timestamps=True,
-                transcript_mode=transcript_mode,
-            )
+            if vocabulary is not None:
+                result = await backend.transcribe(
+                    str(chunk_path),
+                    language=language,
+                    word_timestamps=True,
+                    vocabulary=vocabulary,
+                    transcript_mode=transcript_mode,
+                )
+            else:
+                result = await backend.transcribe(
+                    str(chunk_path),
+                    language=language,
+                    word_timestamps=True,
+                    transcript_mode=transcript_mode,
+                )
             if result.text.strip():
                 texts.append(result.text.strip())
             detected_language = result.language or detected_language
@@ -338,12 +351,17 @@ def run_pipeline(job_dir: Path) -> dict[str, object]:
     input_filename = job.get("input_file")
     model_name = job.get("model")
     language = job.get("language")
+    raw_vocabulary = job.get("vocabulary")
     if not isinstance(input_filename, str):
         raise ValueError("job.json is missing input_file")
     if not isinstance(model_name, str):
         raise ValueError("job.json is missing model")
     if language is not None and not isinstance(language, str):
         raise ValueError("job.json language must be a string or null")
+    job_vocabulary: list[str] | None = None
+    if raw_vocabulary is not None:
+        job_vocabulary = normalize_vocabulary(raw_vocabulary, source="job.json vocabulary")
+    active_vocabulary = config.resolve_vocabulary(job_vocabulary)
 
     result_path = job_dir / "result.json"
     result_path.unlink(missing_ok=True)
@@ -373,6 +391,7 @@ def run_pipeline(job_dir: Path) -> dict[str, object]:
             chunks,
             model_name=model_name,
             language=language,
+            vocabulary=job_vocabulary,
         )
     )
 
@@ -382,14 +401,26 @@ def run_pipeline(job_dir: Path) -> dict[str, object]:
 
     _emit_phase("aligning", 0.92)
     alignment = align_words(words, turns, smoothing=get_speaker_smoothing())
-    payload: dict[str, object] = {
-        "text": text,
-        "language": detected_language,
-        "duration": duration,
-        "model": model_name,
-        "diarization_model": diarization_model,
-        "speakers": alignment.speakers,
-        "segments": [
+    if active_vocabulary:
+        text, text_edits = canonicalize_text(text, active_vocabulary)
+        segment_payloads = [
+            {
+                "id": segment.id,
+                "start": segment.start,
+                "end": segment.end,
+                "speaker": segment.speaker,
+                "text": canonicalize_text(segment.text, active_vocabulary)[0],
+            }
+            for segment in alignment.segments
+        ]
+        log_event(
+            logging.INFO,
+            "job_vocabulary_canonicalized",
+            vocab_terms=len(active_vocabulary),
+            vocab_edits=len(text_edits),
+        )
+    else:
+        segment_payloads = [
             {
                 "id": segment.id,
                 "start": segment.start,
@@ -398,7 +429,15 @@ def run_pipeline(job_dir: Path) -> dict[str, object]:
                 "text": segment.text,
             }
             for segment in alignment.segments
-        ],
+        ]
+    payload: dict[str, object] = {
+        "text": text,
+        "language": detected_language,
+        "duration": duration,
+        "model": model_name,
+        "diarization_model": diarization_model,
+        "speakers": alignment.speakers,
+        "segments": segment_payloads,
     }
     atomic_write_json(result_path, payload)
     _emit_phase("aligning", 0.99)

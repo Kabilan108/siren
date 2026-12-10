@@ -90,6 +90,7 @@ def load_backend(
         return load_cohere_backend(model_name)
     if is_parakeet_model(model_name):
         return load_parakeet_backend(model_name)
+    config.default_vocabulary()
     return WhisperBackend(WhisperModel(model_name, **get_whisper_params()))
 
 

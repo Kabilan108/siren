@@ -24,6 +24,7 @@ from siren.api.auth import verify_token
 from siren.audio import ensure_16k_wav, get_wav_info, save_upload_file
 from siren.backends.base import TranscriptionBackend
 from siren.backends.speech_gate import file_has_speech
+from siren.canonicalize import canonicalize_text
 from siren.concurrency import run_in_worker_thread
 from siren.logging_utils import log_event
 from siren.scheduling import PreviewRejectedError, Priority
@@ -109,10 +110,10 @@ async def transcribe_audio(
     vocabulary: str | None = Form(
         None,
         description=(
-            "JSON array of terms to boost for nvidia/parakeet-tdt-0.6b-v2, "
+            "JSON array of glossary terms for phonetic canonicalization across all models "
+            "(and GPU boosting for nvidia/parakeet-tdt-0.6b-v2), "
             f"at most {MAX_TERMS} terms of 1-{MAX_TERM_CHARS} characters. "
-            "Omit it to use the server default; [] disables boosting. "
-            "Other models ignore it."
+            "Omit it to use the server default; [] disables canonicalization and boosting."
         ),
     ),
     transcript_mode: str | None = Form(
@@ -213,6 +214,7 @@ async def transcribe_audio(
 
         gated = False
         gate_ms: int | None = None
+        backend: TranscriptionBackend | None = None
         if _speech_gate_enabled(target_model):
             # Silero runs on the CPU, so the gate stays outside the GPU semaphore.
             gated, gate_ms = await _speech_gate_rejects(audio_path, request_id=request_id)
@@ -250,7 +252,25 @@ async def transcribe_audio(
                 for word in (segment.words or [])
             ]
             if words:
-                result.segments = segment_words(words)
+                pause_segments = segment_words(words)
+                decoder = getattr(backend, "decoder", None)
+                decoder_defaults = getattr(decoder, "default_terms", None)
+                active_pause_vocab = config.resolve_vocabulary(
+                    boost_terms,
+                    default=decoder_defaults if isinstance(decoder_defaults, list) else None,
+                )
+                if active_pause_vocab:
+                    pause_segments = [
+                        segment.model_copy(
+                            update={
+                                "text": canonicalize_text(
+                                    segment.text, active_pause_vocab
+                                )[0]
+                            }
+                        )
+                        for segment in pause_segments
+                    ]
+                result.segments = pause_segments
             else:
                 log_event(
                     logging.WARNING,

@@ -13,6 +13,7 @@ import torch
 
 from siren import config
 from siren.audio import get_wav_info
+from siren.canonicalize import canonicalize_result
 from siren.concurrency import run_in_worker_thread
 from siren.logging_utils import log_event
 from siren.schemas import (
@@ -258,32 +259,43 @@ async def process_parakeet_transcription(
         torch.cuda.synchronize()
     elapsed_ms = int((time.perf_counter() - start) * 1000)
 
-    log_event(
-        logging.INFO,
-        "parakeet_transcribe",
-        request_id=request_id,
-        latency_ms=elapsed_ms,
-        **decoding_fields,
-        **audio_info,
-        **get_cuda_stats(),
-    )
+    default_terms = decoder.default_terms if decoder is not None else None
+    active_vocabulary = config.resolve_vocabulary(vocabulary, default=default_terms)
+
     if not output:
-        return TranscriptionResult(
+        result = TranscriptionResult(
             text="",
             language="en",
             duration=float(audio_info.get("audio_duration_sec", 0.0)),
             segments=[],
         )
-    hypothesis = output[0]
-    return TranscriptionResult(
-        text=str(hypothesis.text),
-        language="en",
-        duration=float(audio_info.get("audio_duration_sec", 0.0)),
-        segments=parakeet_segments(
-            hypothesis,
-            word_timestamps=word_timestamps,
-        ),
+        vocab_edits_count = 0
+    else:
+        hypothesis = output[0]
+        raw_result = TranscriptionResult(
+            text=str(hypothesis.text),
+            language="en",
+            duration=float(audio_info.get("audio_duration_sec", 0.0)),
+            segments=parakeet_segments(
+                hypothesis,
+                word_timestamps=word_timestamps,
+            ),
+        )
+        result, vocab_edits = canonicalize_result(raw_result, active_vocabulary)
+        vocab_edits_count = len(vocab_edits)
+
+    log_event(
+        logging.INFO,
+        "parakeet_transcribe",
+        request_id=request_id,
+        latency_ms=elapsed_ms,
+        vocab_terms=len(active_vocabulary),
+        vocab_edits=vocab_edits_count,
+        **decoding_fields,
+        **audio_info,
+        **get_cuda_stats(),
     )
+    return result
 
 
 class ParakeetBackend:
@@ -301,13 +313,6 @@ class ParakeetBackend:
         vocabulary: Sequence[str] | None = None,
         transcript_mode: str | None = None,
     ) -> TranscriptionResult:
-        if vocabulary is not None and self.decoder is None:
-            log_event(
-                logging.INFO,
-                "vocabulary_ignored",
-                request_id=request_id,
-                reason="model does not support boosting",
-            )
         if transcript_mode is not None:
             log_event(
                 logging.INFO,

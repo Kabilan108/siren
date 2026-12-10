@@ -1,4 +1,4 @@
-"""Validation for Parakeet boosting vocabularies (request field and env default)."""
+"""Validation for glossary vocabularies (request field and env default)."""
 
 import json
 from collections.abc import Sequence

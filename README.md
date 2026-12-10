@@ -200,15 +200,16 @@ Durable jobs call their backend directly and are not gated, except when
 `SIREN_JOB_ASR_URL` routes their chunks through this endpoint; then a chunk
 with no detected speech returns no words.
 
-### Vocabulary boosting
+### Vocabulary canonicalization and boosting
 
-`nvidia/parakeet-tdt-0.6b-v2` accepts an optional multipart field `vocabulary`,
-a JSON array of terms to boost:
+`POST /v1/audio/transcriptions`, `POST /v1/audio/transcriptions/preview`, and
+`POST /v1/jobs/transcripts` accept an optional multipart field `vocabulary`,
+a JSON array of glossary terms:
 
 ```bash
 curl -H "Authorization: Bearer $SIREN_API_KEY" \
   -F "file=@dictation.wav" \
-  -F "model=nvidia/parakeet-tdt-0.6b-v2" \
+  -F "model=CohereLabs/cohere-transcribe-2.0" \
   -F 'vocabulary=["Claude", "tmux", "Sietch"]' \
   https://siren.example/v1/audio/transcriptions
 ```
@@ -217,12 +218,16 @@ curl -H "Authorization: Bearer $SIREN_API_KEY" \
   characters. Duplicates are dropped case-insensitively; the first spelling
   wins. Anything else is a 400 with a message naming the problem.
 - Omitting the field, or sending it empty, uses the server default list (other
-  form fields treat an empty value the same way). `[]` turns boosting off for
-  that request.
-- Other Parakeet models and Whisper validate the field but ignore it. Whisper
-  keeps its fixed terminology prompt.
+  form fields treat an empty value the same way). `[]` disables both
+  canonicalization and boosting for that request.
+- Every backend (Cohere, Parakeet, and Whisper) runs shared CPU phonetic
+  glossary canonicalization (`PhoneticCanon`) on transcript text and segment
+  text without modifying GPU decoding.
+- On `nvidia/parakeet-tdt-0.6b-v2`, `vocabulary` also drives NeMo's GPU greedy
+  boosting tree before post-processing canonicalization. Whisper keeps its
+  fixed terminology prompt in addition to post-processing canonicalization.
 
-Boosting builds a NeMo greedy boosting tree. siren keeps the four most recently
+On `nvidia/parakeet-tdt-0.6b-v2`, boosting builds a NeMo greedy boosting tree. siren keeps the four most recently
 used lists built, keyed by the normalized term set (order does not matter), and
 swaps decoding state only when a request's list differs from the active one.
 Swaps happen under the inference lock, so they never overlap a running request.
@@ -234,7 +239,8 @@ list decodes as fast as no list. Send the same list on every request.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `SIREN_PARAKEET_BOOST_TERMS` | unset | Default list as a JSON array, same rules as `vocabulary`. `[]` means no default boosting. |
+| `SIREN_DEFAULT_VOCABULARY` | unset | Server default glossary as a JSON array, same rules as `vocabulary`. `[]` disables default canonicalization/boosting. |
+| `SIREN_PARAKEET_BOOST_TERMS` | unset | Legacy Parakeet default list (also used as fallback default if `SIREN_DEFAULT_VOCABULARY` is unset). `[]` means no default boosting. |
 | `SIREN_PARAKEET_CLAUDE_HINT` | `false` | When `SIREN_PARAKEET_BOOST_TERMS` is unset, `true` makes the default `["Claude"]`. |
 | `SIREN_PARAKEET_BOOST_CONTEXT_SCORE` | `1.0` | Score per arc in the boosting tree. |
 | `SIREN_PARAKEET_BOOST_DEPTH_SCALING` | `2.0` | Depth scaling of the boosting tree. |
