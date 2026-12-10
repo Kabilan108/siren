@@ -117,6 +117,34 @@ temporary model after ASR. Parakeet support can remain installed without loading
 it. Changing these defaults requires updating clients and the server's persisted
 model selection; changing the Python default alone does not override saved state.
 
+## Cohere Transcribe 2
+
+Siren supports `CohereLabs/cohere-transcribe-2.0` and
+`CohereLabs/cohere-transcribe-2.0-nano` through a native C/CUDA shared library
+built from pinned `antirez/cohere-asr.c` (`SIREN_COHERE_LIB`, wired
+automatically to the CUDA build by the Nix flake devShell and NixOS module;
+point `SIREN_COHERE_LIB` at the `cohere-asr-cpu` package output for OpenBLAS
+CPU inference). Checkpoints download into `HF_HOME` and use `HF_TOKEN_PATH` if
+present to avoid Hugging Face Hub rate limits.
+
+- **Transcript mode:** `POST /v1/audio/transcriptions` accepts an optional
+  `transcript_mode` form field (`clean` or `verbatim`). Interactive dictation
+  defaults to `clean` (omits fillers and false starts); durable meeting jobs
+  (`/v1/jobs/transcripts` and `ResidentBackend`) default to `verbatim` with
+  10 ms word timestamps.
+- **Language:** Defaults to `en` when omitted. Pass `auto` or any of Cohere's
+  14 supported ISO codes (`ar`, `de`, `el`, `en`, `es`, `fr`, `it`, `ja`, `ko`,
+  `nl`, `pl`, `pt`, `vi`, `zh`) explicitly. In `auto` mode, responses report
+  `"auto"` because the C API does not expose the detected language label. For
+  `ja` and `zh` with word timestamps, reconstructed segment text joins token
+  pieces with spaces; top-level `text` is authoritative.
+- **Speech gate:** `SIREN_COHERE_SPEECH_GATE` defaults to `true`, running the
+  whole-input Silero speech check outside the GPU semaphore to skip silent
+  dictation clips.
+- **Meeting jobs:** Set `SIREN_JOB_ASR_URL=http://127.0.0.1:8301` so durable
+  meeting jobs reuse the resident Cohere model rather than loading a second
+  native CUDA context in the worker subprocess.
+
 ## Health check
 
 `GET /health` is unauthenticated and returns the running service version:

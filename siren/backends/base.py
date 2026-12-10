@@ -13,4 +13,5 @@ class TranscriptionBackend(Protocol):
         word_timestamps: bool = False,
         request_id: str | None = None,
         vocabulary: Sequence[str] | None = None,
+        transcript_mode: str | None = None,
     ) -> TranscriptionResult: ...

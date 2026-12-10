@@ -13,6 +13,7 @@ from faster_whisper import WhisperModel
 
 from siren import config
 from siren.backends.base import TranscriptionBackend
+from siren.backends.cohere import load_cohere_backend
 from siren.backends.parakeet import load_parakeet_backend
 from siren.backends.whisper import WhisperBackend
 from siren.concurrency import run_in_worker_thread
@@ -50,7 +51,9 @@ def get_whisper_params() -> WhisperParams:
 def get_available_models() -> list[ModelInfo]:
     return [
         ModelInfo(id=model_name)
-        for model_name in config.WHISPER_MODELS + config.PARAKEET_MODELS
+        for model_name in (
+            config.WHISPER_MODELS + config.PARAKEET_MODELS + config.COHERE_MODELS
+        )
     ]
 
 
@@ -58,6 +61,18 @@ def is_parakeet_model(model_name: str) -> bool:
     return model_name in config.PARAKEET_MODELS or model_name.startswith(
         "nvidia/parakeet"
     )
+
+
+def is_cohere_model(model_name: str) -> bool:
+    return model_name in config.COHERE_MODELS or model_name.startswith(
+        "CohereLabs/cohere-transcribe-"
+    )
+
+
+def close_backend(backend: object) -> None:
+    close = getattr(backend, "close", None)
+    if callable(close):
+        close()
 
 
 def load_backend(
@@ -69,6 +84,8 @@ def load_backend(
     if request_id is not None:
         fields["request_id"] = request_id
     log_event(logging.INFO, "model_load_started", **fields)
+    if is_cohere_model(model_name):
+        return load_cohere_backend(model_name)
     if is_parakeet_model(model_name):
         return load_parakeet_backend(model_name)
     return WhisperBackend(WhisperModel(model_name, **get_whisper_params()))
@@ -141,6 +158,7 @@ async def _load_model_in_background(
     global current_backend, current_model_name, model_load_error
     try:
         if current_backend is not None:
+            close_backend(current_backend)
             current_backend = None
             torch.cuda.empty_cache()
 
@@ -284,5 +302,6 @@ def reset_model_state() -> None:
 def unload_model() -> None:
     global current_backend
 
+    close_backend(current_backend)
     current_backend = None
     torch.cuda.empty_cache()

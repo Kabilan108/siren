@@ -24,7 +24,7 @@ from siren.io import atomic_write_json
 from siren.jobs import get_chunk_seconds, get_memory_fraction
 from siren.jobs.resident import ResidentBackend, validate_resident_url
 from siren.logging_utils import log_event
-from siren.models import load_backend
+from siren.models import close_backend, is_cohere_model, load_backend
 from siren.schemas import DiarizationTurn, TranscriptionWord
 
 _PARENT_POLL_SECONDS = 5.0
@@ -264,11 +264,13 @@ async def _transcribe_chunks(
     words: list[TranscriptionWord] = []
     detected_language = language or "en"
     try:
+        transcript_mode = "verbatim" if is_cohere_model(model_name) else None
         for index, (chunk_path, start_offset) in enumerate(chunks):
             result = await backend.transcribe(
                 str(chunk_path),
                 language=language,
                 word_timestamps=True,
+                transcript_mode=transcript_mode,
             )
             if result.text.strip():
                 texts.append(result.text.strip())
@@ -287,6 +289,7 @@ async def _transcribe_chunks(
                 0.1 + (0.6 * (index + 1) / max(1, len(chunks))),
             )
     finally:
+        close_backend(backend)
         del backend
         if client is not None:
             await client.aclose()

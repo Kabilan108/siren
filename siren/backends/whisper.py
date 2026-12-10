@@ -99,6 +99,7 @@ class WhisperBackend:
         word_timestamps: bool = False,
         request_id: str | None = None,
         vocabulary: Sequence[str] | None = None,
+        transcript_mode: str | None = None,
     ) -> TranscriptionResult:
         # Whisper keeps its fixed terminology prompt; boost lists are Parakeet-only.
         if vocabulary is not None:
@@ -107,6 +108,13 @@ class WhisperBackend:
                 "vocabulary_ignored",
                 request_id=request_id,
                 reason="model does not support boosting",
+            )
+        if transcript_mode is not None:
+            log_event(
+                logging.INFO,
+                "transcript_mode_ignored",
+                request_id=request_id,
+                reason="model does not support transcript_mode",
             )
         return await process_whisper_transcription(
             audio_path,

@@ -30,6 +30,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         # Read per request; fail startup instead of the first request on a typo.
         config.parakeet_speech_gate_enabled()
+        config.cohere_speech_gate_enabled()
         models.current_model_name = config.load_model_name()
         await models.ensure_model_loaded(models.current_model_name)
         yield

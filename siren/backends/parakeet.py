@@ -299,6 +299,7 @@ class ParakeetBackend:
         word_timestamps: bool = False,
         request_id: str | None = None,
         vocabulary: Sequence[str] | None = None,
+        transcript_mode: str | None = None,
     ) -> TranscriptionResult:
         if vocabulary is not None and self.decoder is None:
             log_event(
@@ -306,6 +307,13 @@ class ParakeetBackend:
                 "vocabulary_ignored",
                 request_id=request_id,
                 reason="model does not support boosting",
+            )
+        if transcript_mode is not None:
+            log_event(
+                logging.INFO,
+                "transcript_mode_ignored",
+                request_id=request_id,
+                reason="model does not support transcript_mode",
             )
         return await process_parakeet_transcription(
             audio_path,

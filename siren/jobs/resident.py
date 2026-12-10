@@ -40,12 +40,15 @@ class ResidentBackend:
         language: str | None = None,
         word_timestamps: bool = False,
         request_id: str | None = None,
+        transcript_mode: str | None = None,
     ) -> TranscriptionResult:
         data = {"model": self.model_name, "response_format": "verbose_json"}
         if word_timestamps:
             data["timestamp_granularities[]"] = "word"
         if language is not None:
             data["language"] = language
+        if transcript_mode is not None:
+            data["transcript_mode"] = transcript_mode
         # The worker supplies bounded WAV chunks; read off its event loop.
         audio = await asyncio.to_thread(Path(audio_path).read_bytes)
         response = await self.client.post(

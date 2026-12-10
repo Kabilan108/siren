@@ -84,6 +84,14 @@ async def transcribe_audio(
             "Other models ignore it."
         ),
     ),
+    transcript_mode: str | None = Form(
+        None,
+        description=(
+            "Transcript style for Cohere Transcribe 2 models: 'clean' (default "
+            "for interactive dictation; omits fillers and false starts) or "
+            "'verbatim' (keeps fillers and repetitions). Other models ignore it."
+        ),
+    ),
 ) -> VerboseTranscriptionResponse | TranscriptionResponse:
     original_path: str | None = None
     converted_path: str | None = None
@@ -112,6 +120,17 @@ async def transcribe_audio(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="timestamp_granularities requires response_format=verbose_json.",
                 )
+        if (
+            transcript_mode is not None
+            and transcript_mode not in config.COHERE_TRANSCRIPT_MODES
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Invalid transcript_mode: '{transcript_mode}'. "
+                    "Supported values: 'clean', 'verbatim'."
+                ),
+            )
         boost_terms: list[str] | None = None
         if vocabulary is not None:
             try:
@@ -127,6 +146,14 @@ async def transcribe_audio(
         )
         word_timestamps = return_word_timestamps or segmentation == "pause"
         target_model = models.resolve_transcription_model_name(model)
+        if models.is_cohere_model(target_model):
+            try:
+                config.normalize_cohere_language(language)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                )
         if segmentation == "pause" and not models.is_parakeet_model(target_model):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -155,13 +182,25 @@ async def transcribe_audio(
 
         gated = False
         gate_ms: int | None = None
-        if models.is_parakeet_model(target_model) and config.parakeet_speech_gate_enabled():
+        use_speech_gate = (
+            models.is_parakeet_model(target_model)
+            and config.parakeet_speech_gate_enabled()
+        ) or (
+            models.is_cohere_model(target_model)
+            and config.cohere_speech_gate_enabled()
+        )
+        if use_speech_gate:
             # Silero runs on the CPU, so the gate stays outside the GPU semaphore.
             gated, gate_ms = await _speech_gate_rejects(audio_path, request_id=request_id)
         if gated:
+            gated_language = (
+                config.normalize_cohere_language(language)
+                if models.is_cohere_model(target_model)
+                else "en"
+            )
             result = TranscriptionResult(
                 text="",
-                language="en",
+                language=gated_language,
                 duration=float(audio_info.get("audio_duration_sec", 0.0)),
                 segments=[],
             )
@@ -177,6 +216,7 @@ async def transcribe_audio(
                     word_timestamps=word_timestamps,
                     request_id=request_id,
                     vocabulary=boost_terms,
+                    transcript_mode=transcript_mode,
                 )
 
         if segmentation == "pause" and not gated:

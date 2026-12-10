@@ -58,6 +58,66 @@ def parakeet_speech_gate_enabled() -> bool:
     return _env_flag("SIREN_PARAKEET_SPEECH_GATE", True)
 
 
+def cohere_speech_gate_enabled() -> bool:
+    """Skip Cohere inference on sync requests whose audio has no speech."""
+    return _env_flag("SIREN_COHERE_SPEECH_GATE", True)
+
+
+def cohere_library_path() -> str | None:
+    raw = os.environ.get("SIREN_COHERE_LIB")
+    if raw is None or not raw.strip():
+        return None
+    return raw.strip()
+
+
+COHERE_LANGUAGE_ALIASES: dict[str, str] = {
+    "auto": "auto",
+    "ar": "ar",
+    "arabic": "ar",
+    "de": "de",
+    "german": "de",
+    "el": "el",
+    "greek": "el",
+    "en": "en",
+    "english": "en",
+    "es": "es",
+    "spanish": "es",
+    "fr": "fr",
+    "french": "fr",
+    "it": "it",
+    "italian": "it",
+    "ja": "ja",
+    "japanese": "ja",
+    "ko": "ko",
+    "korean": "ko",
+    "nl": "nl",
+    "dutch": "nl",
+    "pl": "pl",
+    "polish": "pl",
+    "pt": "pt",
+    "portuguese": "pt",
+    "vi": "vi",
+    "vietnamese": "vi",
+    "zh": "zh",
+    "chinese": "zh",
+}
+
+COHERE_TRANSCRIPT_MODES = frozenset({"clean", "verbatim"})
+
+
+def normalize_cohere_language(language: str | None) -> str:
+    if language is None or not language.strip():
+        return "en"
+    key = language.strip().lower()
+    normalized = COHERE_LANGUAGE_ALIASES.get(key)
+    if normalized is None:
+        supported = ", ".join(sorted(set(COHERE_LANGUAGE_ALIASES.values())))
+        raise ValueError(
+            f"Unsupported language for Cohere: '{language}'. Supported values: {supported}."
+        )
+    return normalized
+
+
 def parakeet_claude_hint_enabled() -> bool:
     return _env_flag("SIREN_PARAKEET_CLAUDE_HINT", False)
 
@@ -93,6 +153,11 @@ def parakeet_boosting_params() -> BoostingParams:
         alpha=_env_float("SIREN_PARAKEET_BOOST_ALPHA", defaults.alpha, minimum=0.0),
     )
 
+
+COHERE_MODELS = [
+    "CohereLabs/cohere-transcribe-2.0",
+    "CohereLabs/cohere-transcribe-2.0-nano",
+]
 
 PARAKEET_MODELS = [
     "nvidia/parakeet-tdt-0.6b-v2",
