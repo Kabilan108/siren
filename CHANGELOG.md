@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.0 - 2026-12-09
+
+- Added the Cohere Transcribe 2.0 backend backed by `cohere-asr.c` (CUDA) with Nix packaging.
+- Added the model-agnostic live preview endpoint (`POST /v1/audio/transcriptions/preview`) and a priority `InferenceGate` so final transcription passes preempt speculative previews and return `409` on contention.
+- Added per-request vocabulary boosting and a whole-recording speech gate on Parakeet TDT v2, plus ASR warm-up on server startup.
+- Added optional diarization speaker-flicker smoothing (off by default).
+
 ## 1.2.1 - 2026-10-27
 
 - Updated the locked certifi and pip releases after the eMudhra CA compromise.
