@@ -312,12 +312,7 @@ def _preview_conflict(code: str) -> JSONResponse:
 
 
 async def _client_disconnected(request: Request) -> None:
-    """Return once the client goes away.
-
-    Request.is_disconnected() cannot see a disconnect through the app's
-    BaseHTTPMiddleware, so this blocks on receive() instead. Call it only
-    after the body has been read.
-    """
+    """Return once the client goes away. Call only after the body is read."""
     while (await request.receive())["type"] != "http.disconnect":
         pass
 
@@ -424,40 +419,37 @@ async def transcribe_preview(
             return rejected("model_not_loaded")
 
         original_path = await save_upload_file(file, request_id=request_id)
+        audio_path = await ensure_16k_wav(original_path, request_id=request_id)
+        if audio_path != original_path:
+            converted_path = audio_path
+        _validate_preview_wav(audio_path)
+
+        if (
+            models.is_parakeet_model(target_model)
+            and config.parakeet_speech_gate_enabled()
+        ):
+            gated, _ = await _speech_gate_rejects(audio_path, request_id=request_id)
+            if gated:
+                return PreviewTranscriptionResponse(
+                    text="",
+                    seq=seq,
+                    model=target_model,
+                    latency_ms=elapsed_ms(),
+                    gated=True,
+                )
+
+        if await request.is_disconnected():
+            log_event(
+                logging.INFO,
+                "preview_disconnected",
+                request_id=request_id,
+                session_id=session_id,
+                seq=seq,
+            )
+            return Response(status_code=CLIENT_CLOSED_REQUEST)
+
         disconnected = asyncio.create_task(_client_disconnected(request))
         try:
-            audio_path = await ensure_16k_wav(original_path, request_id=request_id)
-            if audio_path != original_path:
-                converted_path = audio_path
-            _validate_preview_wav(audio_path)
-
-            if (
-                models.is_parakeet_model(target_model)
-                and config.parakeet_speech_gate_enabled()
-            ):
-                gated, _ = await _speech_gate_rejects(audio_path, request_id=request_id)
-                if gated:
-                    return PreviewTranscriptionResponse(
-                        text="",
-                        seq=seq,
-                        model=target_model,
-                        latency_ms=elapsed_ms(),
-                        gated=True,
-                    )
-
-            # Yield once so the disconnect watcher can observe a disconnect that
-            # already arrived before the idle-gate fast path acquires the slot.
-            await asyncio.sleep(0)
-            if disconnected.done():
-                log_event(
-                    logging.INFO,
-                    "preview_disconnected",
-                    request_id=request_id,
-                    session_id=session_id,
-                    seq=seq,
-                )
-                return Response(status_code=CLIENT_CLOSED_REQUEST)
-
             async with models.inference_gate.slot(
                 Priority.PREVIEW, session_id=session_id, abandon=disconnected
             ) as held:

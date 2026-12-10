@@ -565,25 +565,23 @@ async def test_gate_final_arriving_after_preview_grant_preempts_before_preview_r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chunked", [False, True])
 async def test_preview_disconnected_during_preprocessing_skips_idle_gate_inference(
-    harness: Harness,
+    harness: Harness, chunked: bool,
 ) -> None:
+    harness.load(WHISPER)
     raw = RawRequest(session_id="s")
-    started = asyncio.Event()
-    resume = asyncio.Event()
+    if chunked:
+        raw.headers = [
+            (name, value) for name, value in raw.headers if name != b"content-length"
+        ]
 
-    async def slow_convert(path: str, *, request_id: str) -> str:
-        started.set()
-        await resume.wait()
+    async def immediate_convert(path: str, *, request_id: str) -> str:
+        raw.gone.set()
         return path
 
-    with patch("siren.api.transcriptions.ensure_16k_wav", slow_convert):
-        request = asyncio.create_task(raw.run())
-        await asyncio.wait_for(started.wait(), timeout=2)
-        raw.gone.set()
-        await asyncio.sleep(0.01)
-        resume.set()
-        await asyncio.wait_for(request, timeout=5)
+    with patch("siren.api.transcriptions.ensure_16k_wav", immediate_convert):
+        await asyncio.wait_for(raw.run(), timeout=5)
 
     assert raw.status() == 499
     harness.backend.transcribe.assert_not_awaited()
