@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
+from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from siren import config, models
@@ -86,7 +87,7 @@ class _BodyLimitMiddleware:
                         )
                     },
                 )
-                content_length = _header_value(scope, b"content-length")
+                content_length = Headers(scope=scope).get("content-length")
                 if content_length and content_length.isdigit():
                     if int(content_length) > max_bytes:
                         await too_large(scope, receive, send)
@@ -97,8 +98,6 @@ class _BodyLimitMiddleware:
                         message = await receive()
                         if message["type"] == "http.disconnect":
                             return
-                        if message["type"] != "http.request":
-                            continue
                         body.extend(message.get("body", b""))
                         if len(body) > max_bytes:
                             await too_large(scope, receive, send)
@@ -124,13 +123,6 @@ class _BodyLimitMiddleware:
                     return
                 break
         await self.app(scope, receive, send)
-
-
-def _header_value(scope: Scope, name: bytes) -> str | None:
-    for header_name, header_value in scope.get("headers", ()):
-        if header_name.lower() == name:
-            return header_value.decode("latin-1")
-    return None
 
 
 app.add_middleware(_BodyLimitMiddleware)

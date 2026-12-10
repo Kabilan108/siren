@@ -43,6 +43,16 @@ MAX_PREVIEW_WAV_OVERHEAD_BYTES = 4096
 CLIENT_CLOSED_REQUEST = 499
 
 
+def _speech_gate_enabled(target_model: str) -> bool:
+    return (
+        models.is_parakeet_model(target_model)
+        and config.parakeet_speech_gate_enabled()
+    ) or (
+        models.is_cohere_model(target_model)
+        and config.cohere_speech_gate_enabled()
+    )
+
+
 async def _speech_gate_rejects(audio_path: str, *, request_id: str) -> tuple[bool, int]:
     """Return (no speech found, gate ms). A failing check lets the request through."""
     start = time.perf_counter()
@@ -203,14 +213,7 @@ async def transcribe_audio(
 
         gated = False
         gate_ms: int | None = None
-        use_speech_gate = (
-            models.is_parakeet_model(target_model)
-            and config.parakeet_speech_gate_enabled()
-        ) or (
-            models.is_cohere_model(target_model)
-            and config.cohere_speech_gate_enabled()
-        )
-        if use_speech_gate:
+        if _speech_gate_enabled(target_model):
             # Silero runs on the CPU, so the gate stays outside the GPU semaphore.
             gated, gate_ms = await _speech_gate_rejects(audio_path, request_id=request_id)
         if gated:
@@ -318,24 +321,12 @@ async def _client_disconnected(request: Request) -> None:
 
 
 def _validate_preview_wav(audio_path: str) -> None:
-    """Reject unreadable, header-spoofed, or overlong preview WAVs."""
-    try:
-        with wave.open(audio_path, "rb") as wav_file:
-            frames = wav_file.getnframes()
-            rate = wav_file.getframerate()
-            channels = wav_file.getnchannels()
-            sampwidth = wav_file.getsampwidth()
-    except (wave.Error, EOFError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid preview audio: {exc}",
-        ) from exc
-
-    if rate <= 0 or channels <= 0 or sampwidth <= 0:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid preview audio header.",
-        )
+    """Reject header-spoofed or overlong preview WAVs."""
+    with wave.open(audio_path, "rb") as wav_file:
+        frames = wav_file.getnframes()
+        rate = wav_file.getframerate()
+        channels = wav_file.getnchannels()
+        sampwidth = wav_file.getsampwidth()
 
     expected_pcm_bytes = frames * channels * sampwidth
     file_size = Path(audio_path).stat().st_size
@@ -402,6 +393,16 @@ async def transcribe_preview(
         )
         return _preview_conflict(code)
 
+    def disconnected_response() -> Response:
+        log_event(
+            logging.INFO,
+            "preview_disconnected",
+            request_id=request_id,
+            session_id=session_id,
+            seq=seq,
+        )
+        return Response(status_code=CLIENT_CLOSED_REQUEST)
+
     try:
         boost_terms: list[str] | None = None
         if vocabulary is not None:
@@ -415,6 +416,14 @@ async def transcribe_preview(
         if model is None and models.current_model_name is None:
             return rejected("model_not_loaded")
         target_model = models.resolve_transcription_model_name(model)
+        if models.is_cohere_model(target_model):
+            try:
+                config.normalize_cohere_language(language)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                )
         if _loaded_backend(target_model) is None:
             return rejected("model_not_loaded")
 
@@ -424,10 +433,7 @@ async def transcribe_preview(
             converted_path = audio_path
         _validate_preview_wav(audio_path)
 
-        if (
-            models.is_parakeet_model(target_model)
-            and config.parakeet_speech_gate_enabled()
-        ):
+        if _speech_gate_enabled(target_model):
             gated, _ = await _speech_gate_rejects(audio_path, request_id=request_id)
             if gated:
                 return PreviewTranscriptionResponse(
@@ -439,14 +445,7 @@ async def transcribe_preview(
                 )
 
         if await request.is_disconnected():
-            log_event(
-                logging.INFO,
-                "preview_disconnected",
-                request_id=request_id,
-                session_id=session_id,
-                seq=seq,
-            )
-            return Response(status_code=CLIENT_CLOSED_REQUEST)
+            return disconnected_response()
 
         disconnected = asyncio.create_task(_client_disconnected(request))
         try:
@@ -454,14 +453,7 @@ async def transcribe_preview(
                 Priority.PREVIEW, session_id=session_id, abandon=disconnected
             ) as held:
                 if not held or disconnected.done():
-                    log_event(
-                        logging.INFO,
-                        "preview_disconnected",
-                        request_id=request_id,
-                        session_id=session_id,
-                        seq=seq,
-                    )
-                    return Response(status_code=CLIENT_CLOSED_REQUEST)
+                    return disconnected_response()
                 backend = _loaded_backend(target_model)
                 if backend is None:
                     return rejected("model_not_loaded")

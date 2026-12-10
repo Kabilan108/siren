@@ -145,6 +145,25 @@ present to avoid Hugging Face Hub rate limits.
   meeting jobs reuse the resident Cohere model rather than loading a second
   native CUDA context in the worker subprocess.
 
+## Live dictation previews
+
+`POST /v1/audio/transcriptions/preview` transcribes short rolling windows (at
+most 20 seconds and 4 MiB) for live preview overlays without delaying final
+`POST /v1/audio/transcriptions` requests. It shares the active
+`TranscriptionBackend` through a priority-aware GPU gate (`FINAL` > `PREVIEW`):
+
+- **Priority & superseding:** Any arriving final transcription immediately
+  preempts queued previews (`409` `{"code": "preempted"}`). A newer preview for
+  the same `session_id` supersedes an older queued preview (`409`
+  `{"code": "superseded"}`). Client disconnects return `499` without touching
+  the GPU.
+- **No model reloads:** Previews only run on the already-loaded model; a
+  different or unloaded model returns `409` `{"code": "model_not_loaded"}`.
+- **Speech gate & validation:** Applies the same CPU Silero speech gate (when
+  enabled for Parakeet or Cohere), Cohere language validation, and optional
+  `vocabulary` boosting as `/v1/audio/transcriptions`. Returns
+  `{"text", "seq", "model", "latency_ms", "gated"}`.
+
 ## Health check
 
 `GET /health` is unauthenticated and returns the running service version:

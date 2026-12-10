@@ -102,17 +102,9 @@ class InferenceGate:
             if abandon is not None and abandon.done():
                 self.release()
                 return False
-            if priority == Priority.PREVIEW:
-                if self.queued(Priority.FINAL) > 0:
-                    self.release()
-                    raise PreviewPreemptedError()
-                if any(
-                    pending.priority == Priority.PREVIEW
-                    and pending.session_id == session_id
-                    for pending in self._waiters
-                ):
-                    self.release()
-                    raise PreviewSupersededError()
+            if priority == Priority.PREVIEW and self.queued(Priority.FINAL) > 0:
+                self.release()
+                raise PreviewPreemptedError()
             return True
         self._withdraw(waiter)
         return False
@@ -157,16 +149,13 @@ class InferenceGate:
     def _withdraw(self, waiter: _Waiter) -> None:
         if waiter in self._waiters:
             self._waiters.remove(waiter)
-        if not waiter.future.done():
-            waiter.future.cancel()
-        elif not waiter.future.cancelled() and waiter.future.exception() is None:
+        elif waiter.future.done() and waiter.future.exception() is None:
             self.release()
 
     def _next_waiter(self) -> _Waiter | None:
-        pending = [waiter for waiter in self._waiters if not waiter.future.done()]
-        if not pending:
+        if not self._waiters:
             return None
-        return min(pending, key=lambda waiter: waiter.priority)
+        return min(self._waiters, key=lambda waiter: waiter.priority)
 
     def _reject_previews(
         self,
@@ -180,5 +169,4 @@ class InferenceGate:
         ]
         for waiter in rejected:
             self._waiters.remove(waiter)
-            if not waiter.future.done():
-                waiter.future.set_exception(error())
+            waiter.future.set_exception(error())

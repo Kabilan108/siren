@@ -23,6 +23,7 @@ from siren.server import app
 
 TOKEN = "dev_token"
 PARAKEET = "nvidia/parakeet-tdt-0.6b-v2"
+COHERE = "CohereLabs/cohere-transcribe-2.0"
 WHISPER = "distil-small.en"
 PREVIEW_URL = "/v1/audio/transcriptions/preview"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -503,9 +504,16 @@ class RawRequest:
 
 
 @pytest.mark.asyncio
-async def test_preview_disconnected_while_queued_skips_inference(harness: Harness) -> None:
+@pytest.mark.parametrize("chunked", [False, True])
+async def test_preview_disconnected_while_queued_skips_inference(
+    harness: Harness, chunked: bool,
+) -> None:
     await models.inference_gate.acquire()
     raw = RawRequest(session_id="s")
+    if chunked:
+        raw.headers = [
+            (name, value) for name, value in raw.headers if name != b"content-length"
+        ]
     request = asyncio.create_task(raw.run())
     await until(lambda: models.inference_gate.queued(Priority.PREVIEW) == 1)
     raw.gone.set()
@@ -543,9 +551,6 @@ async def test_preview_backend_failure_returns_500_and_cleans_up(
     assert not models.inference_gate.locked()
 
 
-# Review-loop Round 1 regressions (S1-S4)
-
-
 @pytest.mark.asyncio
 async def test_gate_final_arriving_after_preview_grant_preempts_before_preview_runs() -> None:
     gate = InferenceGate()
@@ -561,6 +566,23 @@ async def test_gate_final_arriving_after_preview_grant_preempts_before_preview_r
         await asyncio.wait_for(preview, timeout=1)
     assert await asyncio.wait_for(final, timeout=1) is True
     gate.release()
+    assert not gate.locked()
+
+
+@pytest.mark.asyncio
+async def test_gate_abandon_ready_at_grant_releases_slot() -> None:
+    gate = InferenceGate()
+    await gate.acquire(Priority.FINAL)
+    abandon: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    preview = asyncio.create_task(
+        gate.acquire(Priority.PREVIEW, session_id="s", abandon=abandon)
+    )
+    await until(lambda: gate.queued(Priority.PREVIEW) == 1)
+
+    gate.release()
+    abandon.set_result(None)
+
+    assert await asyncio.wait_for(preview, timeout=1) is False
     assert not gate.locked()
 
 
@@ -637,18 +659,27 @@ async def test_preview_rejects_oversized_sized_and_streamed_uploads_with_413(
 
 
 @pytest.mark.asyncio
-async def test_preview_chunked_upload_still_observes_disconnect(harness: Harness) -> None:
-    await models.inference_gate.acquire()
-    raw = RawRequest(session_id="chunked")
-    raw.headers = [
-        (name, value) for name, value in raw.headers if name != b"content-length"
-    ]
-    request = asyncio.create_task(raw.run())
-    await until(lambda: models.inference_gate.queued(Priority.PREVIEW) == 1)
-    raw.gone.set()
-    await until(lambda: models.inference_gate.queued() == 0)
-    models.inference_gate.release()
-    await asyncio.wait_for(request, timeout=5)
-    assert raw.status() == 499
+async def test_preview_cohere_speech_gate_skips_silent_clip(
+    client: httpx.AsyncClient, harness: Harness,
+) -> None:
+    harness.load(COHERE)
+    with patch("siren.api.transcriptions.file_has_speech", MagicMock(return_value=False)):
+        response = await harness.preview(client, model=COHERE, seq="7")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["text"] == ""
+    assert payload["gated"] is True
+    assert payload["seq"] == 7
+    assert payload["model"] == COHERE
     harness.backend.transcribe.assert_not_awaited()
-    assert not models.inference_gate.locked()
+
+
+@pytest.mark.asyncio
+async def test_preview_cohere_invalid_language_returns_400_before_upload(
+    client: httpx.AsyncClient, harness: Harness,
+) -> None:
+    harness.load(COHERE)
+    response = await harness.preview(client, model=COHERE, language="xx")
+    assert response.status_code == 400
+    harness.save_upload.assert_not_awaited()
+    harness.backend.transcribe.assert_not_awaited()
