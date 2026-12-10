@@ -4,7 +4,6 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
-from starlette.types import Message
 
 from siren import config, models
 from siren.api import (
@@ -47,6 +46,7 @@ _BODY_LIMITS = (
     # it streams; buffering a multi-gigabyte upload here would defeat that.
     ("/v1/jobs/transcripts", lambda: get_max_upload_bytes() + 1024 * 1024, False),
     ("/v1/audio/align", lambda: 64 * 1024 * 1024, True),
+    ("/v1/audio/transcriptions/preview", lambda: 4 * 1024 * 1024, True),
 )
 
 
@@ -93,14 +93,5 @@ async def enforce_body_limits(
                     if len(body) > max_bytes:
                         return too_large
                 request._body = bytes(body)
-
-                async def receive() -> Message:
-                    return {
-                        "type": "http.request",
-                        "body": request._body,
-                        "more_body": False,
-                    }
-
-                request._receive = receive
             break
     return await call_next(request)

@@ -99,6 +99,20 @@ class InferenceGate:
             raise
         if waiter.future.done():
             waiter.future.result()
+            if abandon is not None and abandon.done():
+                self.release()
+                return False
+            if priority == Priority.PREVIEW:
+                if self.queued(Priority.FINAL) > 0:
+                    self.release()
+                    raise PreviewPreemptedError()
+                if any(
+                    pending.priority == Priority.PREVIEW
+                    and pending.session_id == session_id
+                    for pending in self._waiters
+                ):
+                    self.release()
+                    raise PreviewSupersededError()
             return True
         self._withdraw(waiter)
         return False

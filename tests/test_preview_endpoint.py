@@ -541,3 +541,116 @@ async def test_preview_backend_failure_returns_500_and_cleans_up(
     assert response.status_code == 500
     assert harness.leftover_uploads() == []
     assert not models.inference_gate.locked()
+
+
+# Review-loop Round 1 regressions (S1-S4)
+
+
+@pytest.mark.asyncio
+async def test_gate_final_arriving_after_preview_grant_preempts_before_preview_runs() -> None:
+    gate = InferenceGate()
+    await gate.acquire(Priority.FINAL)
+    preview = asyncio.create_task(gate.acquire(Priority.PREVIEW, session_id="s"))
+    await until(lambda: gate.queued(Priority.PREVIEW) == 1)
+
+    # Release hands the slot to preview; before preview resumes, a final arrives.
+    gate.release()
+    final = asyncio.create_task(gate.acquire(Priority.FINAL))
+
+    with pytest.raises(PreviewPreemptedError):
+        await asyncio.wait_for(preview, timeout=1)
+    assert await asyncio.wait_for(final, timeout=1) is True
+    gate.release()
+    assert not gate.locked()
+
+
+@pytest.mark.asyncio
+async def test_preview_disconnected_during_preprocessing_skips_idle_gate_inference(
+    harness: Harness,
+) -> None:
+    raw = RawRequest(session_id="s")
+    started = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def slow_convert(path: str, *, request_id: str) -> str:
+        started.set()
+        await resume.wait()
+        return path
+
+    with patch("siren.api.transcriptions.ensure_16k_wav", slow_convert):
+        request = asyncio.create_task(raw.run())
+        await asyncio.wait_for(started.wait(), timeout=2)
+        raw.gone.set()
+        await asyncio.sleep(0.01)
+        resume.set()
+        await asyncio.wait_for(request, timeout=5)
+
+    assert raw.status() == 499
+    harness.backend.transcribe.assert_not_awaited()
+    assert harness.leftover_uploads() == []
+    assert not models.inference_gate.locked()
+
+
+@pytest.mark.asyncio
+async def test_preview_rejects_header_spoofed_wav_exceeding_pcm_size(
+    client: httpx.AsyncClient, harness: Harness,
+) -> None:
+    async def save_spoofed(upload: UploadFile, *, request_id: str) -> str:
+        path = harness.tmp_path / "spoofed.wav"
+        harness.saved.append(path)
+        write_wav(path, 0.0)
+        # Append 21 s of PCM bytes past a header that declares 0 frames.
+        with path.open("ab") as handle:
+            handle.write(b"\x00\x00" * (16000 * 21))
+        return str(path)
+
+    harness.save_upload.side_effect = save_spoofed
+    response = await harness.preview(client)
+    assert response.status_code == 400
+    assert "header" in response.json()["detail"].lower()
+    harness.backend.transcribe.assert_not_awaited()
+    assert harness.leftover_uploads() == []
+
+
+@pytest.mark.asyncio
+async def test_preview_rejects_oversized_sized_and_streamed_uploads_with_413(
+    client: httpx.AsyncClient, harness: Harness,
+) -> None:
+    big = b"0" * (4 * 1024 * 1024 + 1024)
+    sized = await client.post(
+        PREVIEW_URL,
+        headers={**AUTH, "content-type": "multipart/form-data; boundary=x"},
+        content=big,
+    )
+    assert sized.status_code == 413
+    harness.save_upload.assert_not_awaited()
+
+    async def chunks() -> AsyncIterator[bytes]:
+        for _ in range(5):
+            yield b"0" * (1024 * 1024)
+
+    streamed = await client.post(
+        PREVIEW_URL,
+        headers={**AUTH, "content-type": "multipart/form-data; boundary=x"},
+        content=chunks(),
+    )
+    assert streamed.status_code == 413
+    harness.save_upload.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_preview_chunked_upload_still_observes_disconnect(harness: Harness) -> None:
+    await models.inference_gate.acquire()
+    raw = RawRequest(session_id="chunked")
+    raw.headers = [
+        (name, value) for name, value in raw.headers if name != b"content-length"
+    ]
+    request = asyncio.create_task(raw.run())
+    await until(lambda: models.inference_gate.queued(Priority.PREVIEW) == 1)
+    raw.gone.set()
+    await until(lambda: models.inference_gate.queued() == 0)
+    models.inference_gate.release()
+    await asyncio.wait_for(request, timeout=5)
+    assert raw.status() == 499
+    harness.backend.transcribe.assert_not_awaited()
+    assert not models.inference_gate.locked()

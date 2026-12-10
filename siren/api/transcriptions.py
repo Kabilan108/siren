@@ -1,7 +1,9 @@
 import asyncio
+import contextlib
 import logging
 import time
 import uuid
+import wave
 from pathlib import Path
 
 from fastapi import (
@@ -37,6 +39,7 @@ from siren.vocabulary import MAX_TERM_CHARS, MAX_TERMS, parse_vocabulary
 router = APIRouter()
 
 MAX_PREVIEW_SECONDS = 20.0
+MAX_PREVIEW_WAV_OVERHEAD_BYTES = 4096
 CLIENT_CLOSED_REQUEST = 499
 
 
@@ -319,6 +322,41 @@ async def _client_disconnected(request: Request) -> None:
         pass
 
 
+def _validate_preview_wav(audio_path: str) -> None:
+    """Reject unreadable, header-spoofed, or overlong preview WAVs."""
+    try:
+        with wave.open(audio_path, "rb") as wav_file:
+            frames = wav_file.getnframes()
+            rate = wav_file.getframerate()
+            channels = wav_file.getnchannels()
+            sampwidth = wav_file.getsampwidth()
+    except (wave.Error, EOFError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid preview audio: {exc}",
+        ) from exc
+
+    if rate <= 0 or channels <= 0 or sampwidth <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid preview audio header.",
+        )
+
+    expected_pcm_bytes = frames * channels * sampwidth
+    file_size = Path(audio_path).stat().st_size
+    if file_size > expected_pcm_bytes + MAX_PREVIEW_WAV_OVERHEAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Preview audio WAV header does not match file size.",
+        )
+
+    if frames / rate > MAX_PREVIEW_SECONDS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Preview audio exceeds maximum duration of {MAX_PREVIEW_SECONDS:g} seconds.",
+        )
+
+
 def _loaded_backend(target_model: str) -> TranscriptionBackend | None:
     if (
         models.current_backend is None
@@ -386,29 +424,40 @@ async def transcribe_preview(
             return rejected("model_not_loaded")
 
         original_path = await save_upload_file(file, request_id=request_id)
-        audio_path = await ensure_16k_wav(original_path, request_id=request_id)
-        if audio_path != original_path:
-            converted_path = audio_path
-        audio_info = get_wav_info(audio_path, request_id=request_id)
-        if float(audio_info.get("audio_duration_sec", 0.0)) > MAX_PREVIEW_SECONDS:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Preview audio exceeds maximum duration of {MAX_PREVIEW_SECONDS:g} seconds.",
-            )
-
-        if models.is_parakeet_model(target_model) and config.parakeet_speech_gate_enabled():
-            gated, _ = await _speech_gate_rejects(audio_path, request_id=request_id)
-            if gated:
-                return PreviewTranscriptionResponse(
-                    text="",
-                    seq=seq,
-                    model=target_model,
-                    latency_ms=elapsed_ms(),
-                    gated=True,
-                )
-
         disconnected = asyncio.create_task(_client_disconnected(request))
         try:
+            audio_path = await ensure_16k_wav(original_path, request_id=request_id)
+            if audio_path != original_path:
+                converted_path = audio_path
+            _validate_preview_wav(audio_path)
+
+            if (
+                models.is_parakeet_model(target_model)
+                and config.parakeet_speech_gate_enabled()
+            ):
+                gated, _ = await _speech_gate_rejects(audio_path, request_id=request_id)
+                if gated:
+                    return PreviewTranscriptionResponse(
+                        text="",
+                        seq=seq,
+                        model=target_model,
+                        latency_ms=elapsed_ms(),
+                        gated=True,
+                    )
+
+            # Yield once so the disconnect watcher can observe a disconnect that
+            # already arrived before the idle-gate fast path acquires the slot.
+            await asyncio.sleep(0)
+            if disconnected.done():
+                log_event(
+                    logging.INFO,
+                    "preview_disconnected",
+                    request_id=request_id,
+                    session_id=session_id,
+                    seq=seq,
+                )
+                return Response(status_code=CLIENT_CLOSED_REQUEST)
+
             async with models.inference_gate.slot(
                 Priority.PREVIEW, session_id=session_id, abandon=disconnected
             ) as held:
@@ -435,6 +484,8 @@ async def transcribe_preview(
             return rejected(exc.code)
         finally:
             disconnected.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await disconnected
 
         latency_ms = elapsed_ms()
         log_event(
