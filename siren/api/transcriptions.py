@@ -1,17 +1,34 @@
+import asyncio
+import contextlib
 import logging
 import time
 import uuid
+import wave
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
+from fastapi.responses import JSONResponse
 
 from siren import config, models
 from siren.api.auth import verify_token
 from siren.audio import ensure_16k_wav, get_wav_info, save_upload_file
+from siren.backends.base import TranscriptionBackend
 from siren.backends.speech_gate import file_has_speech
 from siren.concurrency import run_in_worker_thread
 from siren.logging_utils import log_event
+from siren.scheduling import PreviewRejectedError, Priority
 from siren.schemas import (
+    PreviewTranscriptionResponse,
     TranscriptionResponse,
     TranscriptionResult,
     VerboseTranscriptionResponse,
@@ -20,6 +37,20 @@ from siren.segmentation import segment_words
 from siren.vocabulary import MAX_TERM_CHARS, MAX_TERMS, parse_vocabulary
 
 router = APIRouter()
+
+MAX_PREVIEW_SECONDS = 20.0
+MAX_PREVIEW_WAV_OVERHEAD_BYTES = 4096
+CLIENT_CLOSED_REQUEST = 499
+
+
+def _speech_gate_enabled(target_model: str) -> bool:
+    return (
+        models.is_parakeet_model(target_model)
+        and config.parakeet_speech_gate_enabled()
+    ) or (
+        models.is_cohere_model(target_model)
+        and config.cohere_speech_gate_enabled()
+    )
 
 
 async def _speech_gate_rejects(audio_path: str, *, request_id: str) -> tuple[bool, int]:
@@ -182,14 +213,7 @@ async def transcribe_audio(
 
         gated = False
         gate_ms: int | None = None
-        use_speech_gate = (
-            models.is_parakeet_model(target_model)
-            and config.parakeet_speech_gate_enabled()
-        ) or (
-            models.is_cohere_model(target_model)
-            and config.cohere_speech_gate_enabled()
-        )
-        if use_speech_gate:
+        if _speech_gate_enabled(target_model):
             # Silero runs on the CPU, so the gate stays outside the GPU semaphore.
             gated, gate_ms = await _speech_gate_rejects(audio_path, request_id=request_id)
         if gated:
@@ -275,6 +299,214 @@ async def transcribe_audio(
         raise HTTPException(
             status_code=500,
             detail=f"Transcription failed: {str(exc)}",
+        )
+    finally:
+        await file.close()
+        for path in {converted_path, original_path}:
+            if path:
+                Path(path).unlink(missing_ok=True)
+
+
+def _preview_conflict(code: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={"detail": code, "code": code},
+    )
+
+
+async def _client_disconnected(request: Request) -> None:
+    """Return once the client goes away. Call only after the body is read."""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+def _validate_preview_wav(audio_path: str) -> None:
+    """Reject header-spoofed or overlong preview WAVs."""
+    with wave.open(audio_path, "rb") as wav_file:
+        frames = wav_file.getnframes()
+        rate = wav_file.getframerate()
+        channels = wav_file.getnchannels()
+        sampwidth = wav_file.getsampwidth()
+
+    expected_pcm_bytes = frames * channels * sampwidth
+    file_size = Path(audio_path).stat().st_size
+    if file_size > expected_pcm_bytes + MAX_PREVIEW_WAV_OVERHEAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Preview audio WAV header does not match file size.",
+        )
+
+    if frames / rate > MAX_PREVIEW_SECONDS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Preview audio exceeds maximum duration of {MAX_PREVIEW_SECONDS:g} seconds.",
+        )
+
+
+def _loaded_backend(target_model: str) -> TranscriptionBackend | None:
+    if (
+        models.current_backend is None
+        or models.current_model_name != target_model
+        or models.model_load_error is not None
+    ):
+        return None
+    return models.current_backend
+
+
+@router.post(
+    "/v1/audio/transcriptions/preview",
+    response_model=PreviewTranscriptionResponse,
+    dependencies=[Depends(verify_token)],
+)
+async def transcribe_preview(
+    request: Request,
+    file: UploadFile = File(...),
+    model: str | None = Form(None),
+    language: str | None = Form(None),
+    vocabulary: str | None = Form(None),
+    session_id: str | None = Form(None),
+    seq: int = Form(0),
+) -> PreviewTranscriptionResponse | Response:
+    """Transcribe a short live-dictation window on the already loaded model.
+
+    Previews never load or switch models and yield the GPU to final
+    transcriptions; a preview that loses its place answers 409 with a code
+    the client can ignore.
+    """
+    original_path: str | None = None
+    converted_path: str | None = None
+    request_id = uuid.uuid4().hex
+    request_start = time.perf_counter()
+
+    def elapsed_ms() -> int:
+        return int((time.perf_counter() - request_start) * 1000)
+
+    def rejected(code: str) -> JSONResponse:
+        log_event(
+            logging.INFO,
+            "preview_rejected",
+            request_id=request_id,
+            session_id=session_id,
+            seq=seq,
+            code=code,
+            latency_ms=elapsed_ms(),
+        )
+        return _preview_conflict(code)
+
+    def disconnected_response() -> Response:
+        log_event(
+            logging.INFO,
+            "preview_disconnected",
+            request_id=request_id,
+            session_id=session_id,
+            seq=seq,
+        )
+        return Response(status_code=CLIENT_CLOSED_REQUEST)
+
+    try:
+        boost_terms: list[str] | None = None
+        if vocabulary is not None:
+            try:
+                boost_terms = parse_vocabulary(vocabulary)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid vocabulary: {exc}",
+                )
+        if model is None and models.current_model_name is None:
+            return rejected("model_not_loaded")
+        target_model = models.resolve_transcription_model_name(model)
+        if models.is_cohere_model(target_model):
+            try:
+                config.normalize_cohere_language(language)
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                )
+        if _loaded_backend(target_model) is None:
+            return rejected("model_not_loaded")
+
+        original_path = await save_upload_file(file, request_id=request_id)
+        audio_path = await ensure_16k_wav(original_path, request_id=request_id)
+        if audio_path != original_path:
+            converted_path = audio_path
+        _validate_preview_wav(audio_path)
+
+        if _speech_gate_enabled(target_model):
+            gated, _ = await _speech_gate_rejects(audio_path, request_id=request_id)
+            if gated:
+                return PreviewTranscriptionResponse(
+                    text="",
+                    seq=seq,
+                    model=target_model,
+                    latency_ms=elapsed_ms(),
+                    gated=True,
+                )
+
+        if await request.is_disconnected():
+            return disconnected_response()
+
+        disconnected = asyncio.create_task(_client_disconnected(request))
+        try:
+            async with models.inference_gate.slot(
+                Priority.PREVIEW, session_id=session_id, abandon=disconnected
+            ) as held:
+                if not held or disconnected.done():
+                    return disconnected_response()
+                backend = _loaded_backend(target_model)
+                if backend is None:
+                    return rejected("model_not_loaded")
+                result = await backend.transcribe(
+                    audio_path,
+                    language=language,
+                    word_timestamps=False,
+                    request_id=request_id,
+                    vocabulary=boost_terms,
+                )
+        except PreviewRejectedError as exc:
+            return rejected(exc.code)
+        finally:
+            disconnected.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await disconnected
+
+        latency_ms = elapsed_ms()
+        log_event(
+            logging.INFO,
+            "preview_complete",
+            request_id=request_id,
+            session_id=session_id,
+            seq=seq,
+            model=target_model,
+            latency_ms=latency_ms,
+            text_length=len(result.text),
+        )
+        return PreviewTranscriptionResponse(
+            text=result.text,
+            seq=seq,
+            model=target_model,
+            latency_ms=latency_ms,
+        )
+    except HTTPException as exc:
+        log_event(
+            logging.ERROR,
+            "preview_error",
+            request_id=request_id,
+            status_code=exc.status_code,
+            error=str(exc.detail),
+        )
+        raise
+    except Exception as exc:
+        log_event(
+            logging.ERROR,
+            "preview_error",
+            request_id=request_id,
+            error=str(exc),
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=f"Preview transcription failed: {exc}",
         )
     finally:
         await file.close()

@@ -1,10 +1,11 @@
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from starlette.types import Message
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from siren import config, models
 from siren.api import (
@@ -47,6 +48,7 @@ _BODY_LIMITS = (
     # it streams; buffering a multi-gigabyte upload here would defeat that.
     ("/v1/jobs/transcripts", lambda: get_max_upload_bytes() + 1024 * 1024, False),
     ("/v1/audio/align", lambda: 64 * 1024 * 1024, True),
+    ("/v1/audio/transcriptions/preview", lambda: 4 * 1024 * 1024, True),
 )
 
 
@@ -64,43 +66,63 @@ app.include_router(diarize_router)
 app.include_router(align_router)
 
 
-@app.middleware("http")
-async def enforce_body_limits(
-    request: Request,
-    call_next: Callable[[Request], Awaitable[Response]],
-) -> Response:
-    if request.method == "POST":
-        for prefix, limit, buffer_when_unsized in _BODY_LIMITS:
-            if not request.url.path.startswith(prefix):
-                continue
-            max_bytes = limit()
-            too_large = JSONResponse(
-                status_code=413,
-                content={
-                    "detail": (
-                        f"Request body exceeds the maximum of {max_bytes} bytes."
-                    )
-                },
-            )
-            content_length = request.headers.get("content-length")
-            if content_length and content_length.isdigit():
-                if int(content_length) > max_bytes:
-                    return too_large
-            elif buffer_when_unsized:
-                body = bytearray()
-                async for chunk in request.stream():
-                    body.extend(chunk)
-                    if len(body) > max_bytes:
-                        return too_large
-                request._body = bytes(body)
+class _BodyLimitMiddleware:
+    """Pure ASGI body-size enforcement so BaseHTTPMiddleware never masks disconnects."""
 
-                async def receive() -> Message:
-                    return {
-                        "type": "http.request",
-                        "body": request._body,
-                        "more_body": False,
-                    }
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
 
-                request._receive = receive
-            break
-    return await call_next(request)
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and scope.get("method") == "POST":
+            path = scope.get("path", "")
+            for prefix, limit, buffer_when_unsized in _BODY_LIMITS:
+                if not path.startswith(prefix):
+                    continue
+                max_bytes = limit()
+                too_large = JSONResponse(
+                    status_code=413,
+                    content={
+                        "detail": (
+                            f"Request body exceeds the maximum of {max_bytes} bytes."
+                        )
+                    },
+                )
+                content_length = Headers(scope=scope).get("content-length")
+                if content_length and content_length.isdigit():
+                    if int(content_length) > max_bytes:
+                        await too_large(scope, receive, send)
+                        return
+                elif buffer_when_unsized:
+                    body = bytearray()
+                    while True:
+                        message = await receive()
+                        if message["type"] == "http.disconnect":
+                            return
+                        body.extend(message.get("body", b""))
+                        if len(body) > max_bytes:
+                            await too_large(scope, receive, send)
+                            return
+                        if not message.get("more_body", False):
+                            break
+
+                    buffered = bytes(body)
+                    sent_body = False
+
+                    async def replay_receive() -> Message:
+                        nonlocal sent_body
+                        if not sent_body:
+                            sent_body = True
+                            return {
+                                "type": "http.request",
+                                "body": buffered,
+                                "more_body": False,
+                            }
+                        return await receive()
+
+                    await self.app(scope, replay_receive, send)
+                    return
+                break
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_BodyLimitMiddleware)

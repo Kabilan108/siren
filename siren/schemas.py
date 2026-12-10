@@ -34,6 +34,14 @@ class VerboseTranscriptionResponse(BaseModel):
     segments: list[TranscriptionSegment]
 
 
+class PreviewTranscriptionResponse(BaseModel):
+    text: str
+    seq: int
+    model: str
+    latency_ms: int
+    gated: bool = False
+
+
 class TranscriptionResult(BaseModel):
     text: str
     language: str

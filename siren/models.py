@@ -18,12 +18,14 @@ from siren.backends.parakeet import load_parakeet_backend
 from siren.backends.whisper import WhisperBackend
 from siren.concurrency import run_in_worker_thread
 from siren.logging_utils import log_event
+from siren.scheduling import InferenceGate
 from siren.schemas import ModelInfo
 
 current_backend: TranscriptionBackend | None = None
 current_model_name: str | None = None
 model_lock = asyncio.Lock()
-inference_semaphore = asyncio.Semaphore(1)
+inference_gate = InferenceGate()
+inference_semaphore = inference_gate
 model_ready = asyncio.Event()
 model_loading_task: asyncio.Task[None] | None = None
 model_loading_target: str | None = None
@@ -287,12 +289,13 @@ async def get_transcription_backend(
 def reset_model_state() -> None:
     global current_backend, current_model_name
     global model_loading_task, model_loading_target, model_load_error
-    global model_lock, inference_semaphore, model_ready
+    global model_lock, inference_gate, inference_semaphore, model_ready
 
     current_backend = None
     current_model_name = None
     model_lock = asyncio.Lock()
-    inference_semaphore = asyncio.Semaphore(1)
+    inference_gate = InferenceGate()
+    inference_semaphore = inference_gate
     model_ready = asyncio.Event()
     model_loading_task = None
     model_loading_target = None
