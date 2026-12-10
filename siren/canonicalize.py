@@ -68,6 +68,8 @@ class _PreparedTerm:
     ny: str
     exact_forms: tuple[str, ...]
     max_len_diff: int
+    prefix: str
+    suffix: str
 
 
 @dataclass(frozen=True)
@@ -117,6 +119,26 @@ def _strip_plural(sq: str, target_sq: str) -> tuple[str, bool]:
     return sq, False
 
 
+def _widen_span(
+    text: str,
+    start: int,
+    end: int,
+    info: _PreparedTerm,
+    *,
+    min_start: int = 0,
+) -> tuple[int, int]:
+    """Absorb adjacent text matching a term's leading/trailing non-word characters."""
+    if (
+        info.prefix
+        and start - len(info.prefix) >= min_start
+        and text[start - len(info.prefix) : start] == info.prefix
+    ):
+        start -= len(info.prefix)
+    if info.suffix and text[end : end + len(info.suffix)] == info.suffix:
+        end += len(info.suffix)
+    return start, end
+
+
 def _protected_word_indices(
     text: str,
     words: list[re.Match[str]],
@@ -158,9 +180,13 @@ class PhoneticCanon:
         prepared: list[_PreparedTerm] = []
         exact_set: set[str] = set()
         for term in sorted(terms, key=lambda s: -len(squash(s))):
-            sq = squash(term)
-            if not sq:
+            norm_term = unicodedata.normalize("NFKC", term)
+            term_words = list(_WORD_RE.finditer(norm_term))
+            if not term_words:
                 continue
+            sq = "".join(match.group().casefold() for match in term_words)
+            prefix = norm_term[: term_words[0].start()]
+            suffix = norm_term[term_words[-1].end() :]
             exact_forms = (term,) if sq.endswith("s") else (term, term + "s")
             prepared.append(
                 _PreparedTerm(
@@ -170,6 +196,8 @@ class PhoneticCanon:
                     ny=_cached_nysiis(sq),
                     exact_forms=exact_forms,
                     max_len_diff=max(2, len(sq) // 3),
+                    prefix=prefix,
+                    suffix=suffix,
                 )
             )
             exact_set.update(exact_forms)
@@ -307,14 +335,21 @@ class PhoneticCanon:
                         plural = True
                     else:
                         continue
-                    orig = current[words[i].start() : words[j].end()]
+                    span_start, span_end = _widen_span(
+                        current,
+                        words[i].start(),
+                        words[j].end(),
+                        info,
+                        min_start=spans[-1][1] if spans else 0,
+                    )
+                    orig = current[span_start:span_end]
                     if orig in info.exact_forms:
                         # Already canonical; mark words protected for shorter terms.
                         protected.update(range(i, j + 1))
                         i = j
                         break
                     repl = info.term + ("s" if plural else "")
-                    spans.append((words[i].start(), words[j].end(), orig, repl))
+                    spans.append((span_start, span_end, orig, repl))
                     i = j
                     break
                 i += 1
@@ -372,28 +407,38 @@ class PhoneticCanon:
                     and (i + 1) not in protected
                     and gaps_ok[i]
                 ):
-                    orig = current[words[i].start() : words[i + 1].end()]
+                    span_start, span_end = _widen_span(
+                        current,
+                        words[i].start(),
+                        words[i + 1].end(),
+                        info,
+                        min_start=spans[-1][1] if spans else 0,
+                    )
+                    orig = current[span_start:span_end]
                     if orig not in info.exact_forms:
                         ok, plural, tier = self._match_phonetic_pair(
                             folded[i], folded[i + 1], info
                         )
                         if ok:
                             repl = info.term + ("s" if plural else "")
-                            spans.append(
-                                (words[i].start(), words[i + 1].end(), orig, repl, tier)
-                            )
+                            spans.append((span_start, span_end, orig, repl, tier))
                             i += 2
                             matched = True
 
                 if not matched:
-                    orig = current[words[i].start() : words[i].end()]
+                    span_start, span_end = _widen_span(
+                        current,
+                        words[i].start(),
+                        words[i].end(),
+                        info,
+                        min_start=spans[-1][1] if spans else 0,
+                    )
+                    orig = current[span_start:span_end]
                     if orig not in info.exact_forms:
                         ok, plural, tier = self._match_phonetic_single(folded[i], info)
                         if ok:
                             repl = info.term + ("s" if plural else "")
-                            spans.append(
-                                (words[i].start(), words[i].end(), orig, repl, tier)
-                            )
+                            spans.append((span_start, span_end, orig, repl, tier))
                     i += 1
 
             if spans:

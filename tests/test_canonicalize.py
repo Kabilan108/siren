@@ -211,6 +211,19 @@ def test_canonicalization_is_idempotent() -> None:
     assert second_edits == []
 
 
+def test_boundary_punctuation_terms_do_not_duplicate_across_passes() -> None:
+    canon = PhoneticCanon([".NET", "C++", "@Ghostty"])
+
+    already_exact = "I use .NET, C++, and @Ghostty daily."
+    assert canon.canonicalize_with_edits(already_exact) == (already_exact, [])
+
+    once = canon.canonicalize("I use .net, c++, and @Ghosty daily.")
+    assert once == "I use .NET, C++, and @Ghostty daily."
+    twice, second_edits = canon.canonicalize_with_edits(once)
+    assert twice == once
+    assert second_edits == []
+
+
 def test_canonicalize_result_updates_text_and_segments_preserving_words() -> None:
     words = [
         TranscriptionWord(start=0.1, end=0.4, word="cloud"),
@@ -691,6 +704,64 @@ def test_job_worker_pipeline_respects_empty_vocabulary_opt_out(
     segments = payload["segments"]
     assert isinstance(segments, list)
     assert segments[0]["text"] == "cloud code on Ghosty"
+
+
+def test_job_worker_pipeline_uses_parakeet_default_for_boosting_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SIREN_DEFAULT_VOCABULARY", '["Stillsuit"]')
+    monkeypatch.setenv("SIREN_PARAKEET_BOOST_TERMS", '["Ghostty"]')
+    job_dir = tmp_path / "job-parakeet-default"
+    job_dir.mkdir()
+    (job_dir / "input.wav").write_bytes(b"fake")
+    (job_dir / "job.json").write_text(
+        json.dumps(
+            {
+                "id": "job_" + "d" * 32,
+                "input_file": "input.wav",
+                "model": PARAKEET,
+                "language": "en",
+            }
+        )
+    )
+
+    monkeypatch.setattr(worker.torch.cuda, "set_per_process_memory_fraction", lambda _f: None)
+    monkeypatch.setattr(worker, "_convert_to_wav", lambda _src, dst: dst.write_bytes(b"wav"))
+    monkeypatch.setattr(worker, "get_wav_info", lambda _p: {"audio_duration_sec": 2.0})
+    monkeypatch.setattr(worker, "_detect_silences", lambda _p, _d: [])
+    monkeypatch.setattr(worker, "_split_wav", lambda _w, _s, _c, _d: [(tmp_path / "c0.wav", 0.0)])
+
+    async def fake_transcribe_chunks(
+        chunks: object,
+        *,
+        model_name: str,
+        language: str | None,
+        vocabulary: object = None,
+    ) -> tuple[str, str, list[TranscriptionWord]]:
+        del chunks, model_name, language
+        assert vocabulary is None
+        return (
+            "run Ghostty",
+            "en",
+            [
+                TranscriptionWord(start=0.1, end=0.3, word="run"),
+                TranscriptionWord(start=0.35, end=0.7, word="Ghosty"),
+            ],
+        )
+
+    monkeypatch.setattr(worker, "_transcribe_chunks", fake_transcribe_chunks)
+    monkeypatch.setattr(
+        worker,
+        "_diarize",
+        lambda _w: ("sortformer", [DiarizationTurn(start=0.0, end=2.0, speaker="SPEAKER_00")]),
+    )
+
+    payload = worker.run_pipeline(job_dir)
+    assert payload["text"] == "run Ghostty"
+    segments = payload["segments"]
+    assert isinstance(segments, list)
+    assert segments[0]["text"] == "run Ghostty"
 
 
 @pytest.mark.asyncio

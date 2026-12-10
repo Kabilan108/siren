@@ -19,6 +19,7 @@ import torch
 from siren import config
 from siren.alignment import align_words, get_speaker_smoothing
 from siren.audio import get_wav_info
+from siren.backends.parakeet import BOOSTING_MODEL
 from siren.canonicalize import canonicalize_text
 from siren.diarization import get_diarization_model
 from siren.diarization.worker import normalize_speaker_label, parse_turns
@@ -361,7 +362,15 @@ def run_pipeline(job_dir: Path) -> dict[str, object]:
     job_vocabulary: list[str] | None = None
     if raw_vocabulary is not None:
         job_vocabulary = normalize_vocabulary(raw_vocabulary, source="job.json vocabulary")
-    active_vocabulary = config.resolve_vocabulary(job_vocabulary)
+    default_vocab = (
+        config.parakeet_default_vocabulary()
+        if model_name == BOOSTING_MODEL
+        else None
+    )
+    active_vocabulary = config.resolve_vocabulary(
+        job_vocabulary,
+        default=default_vocab,
+    )
 
     result_path = job_dir / "result.json"
     result_path.unlink(missing_ok=True)
